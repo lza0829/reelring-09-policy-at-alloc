@@ -13,11 +13,9 @@ class PushIn(BaseModel):
 
 @router.post("/采集/送帧")
 def push(body: PushIn):
-    try:
-        with db() as conn:
-            return push_frame(conn, body.camera_id)
-    except HTTPException as e:
-        if e.status_code == 409 and "卡满" in str(e.detail):
-            with db() as conn:
-                conn.execute("UPDATE cameras SET rec_state='停录' WHERE id=?", (body.camera_id,))
-        raise
+    with db() as conn:
+        result = push_frame(conn, body.camera_id)
+    if result.get("stopped"):
+        # 停录是这一次找槽的收尾，事务已经连同机位停录一起提交。
+        raise HTTPException(409, result["detail"])
+    return result

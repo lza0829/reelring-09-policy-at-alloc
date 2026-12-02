@@ -1,6 +1,32 @@
 from __future__ import annotations
+import os
 from fastapi import HTTPException
 from app.services.common import now_iso, row_dict
+
+
+POLICY_COVER = "覆盖最旧"
+POLICY_STOP = "停录"
+
+
+class SlotSearchStopped(Exception):
+    """找槽按停录收尾。这不是故障：调用方提交停录状态后返回 409。"""
+
+    def __init__(self, detail: str):
+        super().__init__(detail)
+        self.detail = detail
+
+
+def _fault_point(name: str) -> None:
+    """测试接缝：REELRING_FAULT=<name> 在指定点抛出/掐断，用来验事务回滚。"""
+    mode = os.environ.get("REELRING_FAULT")
+    if not mode:
+        return
+    base = mode[: -len("-kill")] if mode.endswith("-kill") else mode
+    if base != name:
+        return
+    if mode.endswith("-kill"):
+        os._exit(1)
+    raise RuntimeError(f"注入故障：{name}")
 
 
 def rules(conn):
@@ -36,9 +62,26 @@ def _next_seq(conn, camera_id: int) -> int:
     return int(row["n"])
 
 
-def alloc_slot(conn, camera_id: int) -> int:
+def _seal(conn, seg_id: int, frames: int) -> None:
+    conn.execute(
+        """UPDATE segments
+           SET frames=?, state='已封口', index_state='已提交', sealed_at=?
+           WHERE id=?""",
+        (frames, now_iso(), seg_id),
+    )
+    conn.execute(
+        "UPDATE index_lines SET state='已提交', at=? WHERE segment_id=? AND state='未提交'",
+        (now_iso(), seg_id),
+    )
+
+
+def find_slot(conn, camera_id: int, policy: str) -> int:
+    """这一次找槽只按传进来的一个策略。
+
+    policy 由调用方在送帧当时从环规读一次后传入；这里不读环规，也不存副本。
+    空槽优先。满卡时：听覆盖最旧就盖本机位最旧的封口段；听停录就停。
+    """
     card = card_for(conn, camera_id)
-    rule = rules(conn)
     occupied = conn.execute(
         "SELECT slot_no FROM segments WHERE camera_id=? AND state IN ('写入中','已封口')",
         (camera_id,),
@@ -47,20 +90,27 @@ def alloc_slot(conn, camera_id: int) -> int:
     for n in range(int(card["slot_count"])):
         if n not in used:
             return n
-    if rule["full_policy"] != "覆盖最旧":
-        raise HTTPException(409, "卡满，按停录停下")
+    if policy != POLICY_COVER:
+        raise SlotSearchStopped("卡满，按停录停下")
     oldest = conn.execute(
         "SELECT * FROM segments WHERE camera_id=? AND state='已封口' ORDER BY seq ASC LIMIT 1",
         (camera_id,),
     ).fetchone()
     if not oldest:
-        raise HTTPException(409, "没有可覆盖的封口片段")
-    conn.execute("UPDATE segments SET state='已覆盖', index_state='作废' WHERE id=?", (oldest["id"],))
+        raise SlotSearchStopped("没有可覆盖的封口片段")
+    conn.execute(
+        "UPDATE segments SET state='已覆盖', index_state='作废' WHERE id=?", (oldest["id"],)
+    )
     conn.execute(
         "UPDATE index_lines SET state='作废', at=? WHERE segment_id=? AND state='已提交'",
         (now_iso(), oldest["id"]),
     )
     return int(oldest["slot_no"])
+
+
+def alloc_slot(conn, camera_id: int) -> int:
+    """按送帧当下的环规找槽（兼容旧调用名）。"""
+    return find_slot(conn, camera_id, rules(conn)["full_policy"])
 
 
 def start_rec(conn, camera_id: int):
@@ -76,13 +126,27 @@ def stop_rec(conn, camera_id: int):
 
 
 def push_frame(conn, camera_id: int):
+    """送一帧。整次要么全落，要么全退。
+
+    环规在送帧这一刻读一次，找槽只认这一次读到的策略。
+    满卡听停录是收尾而不是故障：槽上的封口原样，机位停录，随事务一起提交。
+    其它任何异常都由事务回滚，封口、索引、录制状态都回到这次之前。
+    """
     cam = camera(conn, camera_id)
     if cam["rec_state"] != "录制中":
         raise HTTPException(409, "机位未在录制")
+
     rule = rules(conn)
+    policy = rule["full_policy"]
+    frames_per_seg = int(rule["frames_per_seg"])
     seg = open_segment(conn, camera_id)
     if not seg:
-        slot = alloc_slot(conn, camera_id)
+        try:
+            slot = find_slot(conn, camera_id, policy)
+        except SlotSearchStopped as e:
+            conn.execute("UPDATE cameras SET rec_state='停录' WHERE id=?", (camera_id,))
+            return {"stopped": True, "detail": e.detail, "camera_id": camera_id}
+        _fault_point("slot-after-cover")
         cur = conn.execute(
             """INSERT INTO segments(camera_id, slot_no, seq, state, frames, index_state, opened_at)
                VALUES (?,?,?,'写入中',0,'未提交',?)""",
@@ -93,18 +157,10 @@ def push_frame(conn, camera_id: int):
             (cur.lastrowid, "未提交", now_iso()),
         )
         seg = conn.execute("SELECT * FROM segments WHERE id=?", (cur.lastrowid,)).fetchone()
+
     frames = int(seg["frames"]) + 1
-    if frames >= int(rule["frames_per_seg"]):
-        conn.execute(
-            """UPDATE segments
-               SET frames=?, state='已封口', index_state='已提交', sealed_at=?
-               WHERE id=?""",
-            (frames, now_iso(), seg["id"]),
-        )
-        conn.execute(
-            "UPDATE index_lines SET state='已提交', at=? WHERE segment_id=? AND state='未提交'",
-            (now_iso(), seg["id"]),
-        )
+    if frames >= frames_per_seg:
+        _seal(conn, seg["id"], frames)
     else:
         conn.execute("UPDATE segments SET frames=? WHERE id=?", (frames, seg["id"]))
     return row_dict(conn.execute("SELECT * FROM segments WHERE id=?", (seg["id"],)).fetchone())
@@ -136,7 +192,7 @@ def ring_face(conn, camera_id: int):
            ORDER BY id DESC""",
         (camera_id,),
     ).fetchall()
-    by_slot = {}
+    by_slot: dict[int, object] = {}
     for s in segs:
         by_slot.setdefault(int(s["slot_no"]), s)
     slots = []

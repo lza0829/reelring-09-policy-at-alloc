@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from app.db import db
 from app.services.common import row_dict
+from app.services.ring import _fault_point
 
 router = APIRouter(tags=["卡面"])
 
@@ -46,4 +47,6 @@ def save_rules(body: RuleIn):
             "UPDATE ring_rules SET frames_per_seg=?, full_policy=? WHERE id=1",
             (body.frames_per_seg, body.full_policy),
         )
+        # 写到一半断开：事务里还没提交，环规文字和已封口都留在改前。
+        _fault_point("rule-save")
         return row_dict(conn.execute("SELECT * FROM ring_rules WHERE id=1").fetchone())
